@@ -1,0 +1,642 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Audio Silence Remover</title>
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <script src="https://cdn.jsdelivr.net/npm/wavesurfer.js@7/dist/wavesurfer.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/file-saver@2.0.5/dist/FileSaver.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/lamejs@1.2.1/lame.min.js"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body { background: radial-gradient(circle at 15% 20%, #1f2937 0%, #030712 55%); }
+    .wave-overlay { position: absolute; inset: 0; pointer-events: none; }
+    .wave-silence { position: absolute; top: 0; bottom: 0; background: rgba(239, 68, 68, 0.35); }
+  </style>
+</head>
+<body class="text-slate-100 min-h-screen">
+  <main class="max-w-6xl mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+    <header class="flex items-center justify-between gap-4">
+      <div>
+        <h1 class="text-2xl sm:text-3xl font-semibold tracking-tight">Audio Silence Remover</h1>
+        <p class="text-slate-300 text-sm sm:text-base">Trim long silent sections in one file or many files at once.</p>
+      </div>
+      <button id="themeToggle" class="px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-600 text-sm">Toggle Theme</button>
+    </header>
+
+    <section class="grid md:grid-cols-3 gap-4">
+      <div class="md:col-span-2 space-y-4">
+        <div id="dropzone" class="border-2 border-dashed border-cyan-400/60 rounded-xl p-6 text-center bg-slate-900/50 transition">
+          <p class="font-medium">Drag and drop MP3, WAV, OGG files</p>
+          <p class="text-sm text-slate-300">or</p>
+          <label class="inline-flex mt-2 px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold cursor-pointer hover:bg-cyan-400">
+            Choose Files
+            <input id="fileInput" class="hidden" type="file" accept=".mp3,.wav,.ogg,audio/mpeg,audio/wav,audio/ogg" multiple />
+          </label>
+        </div>
+
+        <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-semibold">Batch Queue</h2>
+            <div class="text-xs text-slate-300">Shortcuts: Space Play/Pause, Ctrl+Enter Process, Ctrl+Z Undo, Ctrl+S Export</div>
+          </div>
+          <div id="fileList" class="space-y-2 max-h-56 overflow-auto pr-1"></div>
+        </div>
+      </div>
+
+      <aside class="space-y-4">
+        <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700 space-y-3">
+          <h2 class="font-semibold">Detection</h2>
+          <label class="block text-sm">Silence Threshold: <span id="thresholdValue" class="font-mono">-40 dB</span></label>
+          <input id="threshold" type="range" min="-70" max="-10" value="-40" class="w-full" />
+
+          <label class="block text-sm">Minimum Silence: <span id="minSilenceValue" class="font-mono">400 ms</span></label>
+          <input id="minSilence" type="range" min="80" max="2000" step="20" value="400" class="w-full" />
+
+          <label class="flex items-center gap-2 text-sm">
+            <input id="normalize" type="checkbox" class="accent-cyan-400" />
+            Normalize volume after trimming
+          </label>
+        </div>
+
+        <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700 space-y-2">
+          <button id="processSelected" class="w-full px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold hover:bg-cyan-400">Process Selected</button>
+          <button id="processAll" class="w-full px-4 py-2 rounded-lg bg-indigo-500 text-white font-semibold hover:bg-indigo-400">Process All</button>
+          <button id="undoBtn" class="w-full px-4 py-2 rounded-lg bg-amber-500 text-slate-950 font-semibold hover:bg-amber-400">Undo Last</button>
+          <button id="exportBtn" class="w-full px-4 py-2 rounded-lg bg-emerald-500 text-slate-950 font-semibold hover:bg-emerald-400">Export Selected</button>
+        </div>
+      </aside>
+    </section>
+
+    <section class="grid lg:grid-cols-2 gap-4">
+      <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700 space-y-3">
+        <h3 class="font-semibold">Original Preview</h3>
+        <audio id="originalAudio" controls class="w-full"></audio>
+        <div class="text-sm text-slate-300">Duration: <span id="originalDuration">-</span></div>
+        <div class="relative h-28 bg-slate-950/80 rounded-lg overflow-hidden">
+          <div id="waveOriginal" class="absolute inset-0"></div>
+          <div id="silenceOverlay" class="wave-overlay"></div>
+        </div>
+      </div>
+
+      <div class="bg-slate-900/50 rounded-xl p-4 border border-slate-700 space-y-3">
+        <h3 class="font-semibold">Cleaned Preview</h3>
+        <audio id="processedAudio" controls class="w-full"></audio>
+        <div class="text-sm text-slate-300">Duration: <span id="processedDuration">-</span></div>
+        <div class="relative h-28 bg-slate-950/80 rounded-lg overflow-hidden">
+          <div id="waveProcessed" class="absolute inset-0"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const state = {
+      files: [],
+      selectedId: null,
+      db: null,
+      waves: { original: null, processed: null }
+    };
+
+    const els = {
+      dropzone: document.getElementById('dropzone'),
+      fileInput: document.getElementById('fileInput'),
+      fileList: document.getElementById('fileList'),
+      threshold: document.getElementById('threshold'),
+      minSilence: document.getElementById('minSilence'),
+      thresholdValue: document.getElementById('thresholdValue'),
+      minSilenceValue: document.getElementById('minSilenceValue'),
+      normalize: document.getElementById('normalize'),
+      processSelected: document.getElementById('processSelected'),
+      processAll: document.getElementById('processAll'),
+      undoBtn: document.getElementById('undoBtn'),
+      exportBtn: document.getElementById('exportBtn'),
+      originalAudio: document.getElementById('originalAudio'),
+      processedAudio: document.getElementById('processedAudio'),
+      originalDuration: document.getElementById('originalDuration'),
+      processedDuration: document.getElementById('processedDuration'),
+      silenceOverlay: document.getElementById('silenceOverlay'),
+      waveOriginal: document.getElementById('waveOriginal'),
+      waveProcessed: document.getElementById('waveProcessed'),
+      themeToggle: document.getElementById('themeToggle')
+    };
+
+    init();
+
+    async function init() {
+      await initDB();
+      await loadStoredFiles();
+      bindEvents();
+      renderFileList();
+      updateSliderLabels();
+    }
+
+    function bindEvents() {
+      els.fileInput.addEventListener('change', e => handleIncomingFiles(e.target.files));
+
+      ['dragenter', 'dragover'].forEach(type => {
+        els.dropzone.addEventListener(type, e => {
+          e.preventDefault();
+          els.dropzone.classList.add('border-cyan-300', 'bg-slate-800/60');
+        });
+      });
+      ['dragleave', 'drop'].forEach(type => {
+        els.dropzone.addEventListener(type, e => {
+          e.preventDefault();
+          els.dropzone.classList.remove('border-cyan-300', 'bg-slate-800/60');
+        });
+      });
+      els.dropzone.addEventListener('drop', e => handleIncomingFiles(e.dataTransfer.files));
+
+      els.threshold.addEventListener('input', updateSliderLabels);
+      els.minSilence.addEventListener('input', updateSliderLabels);
+      els.processSelected.addEventListener('click', () => processSelected());
+      els.processAll.addEventListener('click', () => processAll());
+      els.undoBtn.addEventListener('click', () => undoSelected());
+      els.exportBtn.addEventListener('click', () => exportSelected());
+      els.themeToggle.addEventListener('click', toggleTheme);
+
+      document.addEventListener('keydown', async e => {
+        if (e.ctrlKey && e.key === 'Enter') {
+          e.preventDefault();
+          await processSelected();
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          undoSelected();
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          exportSelected();
+        }
+        if (e.code === 'Space' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+          e.preventDefault();
+          togglePlayPause();
+        }
+      });
+    }
+
+    function toggleTheme() {
+      const dark = document.documentElement.classList.toggle('dark');
+      document.body.classList.toggle('bg-slate-50', !dark);
+      document.body.classList.toggle('text-slate-900', !dark);
+    }
+
+    function updateSliderLabels() {
+      els.thresholdValue.textContent = `${els.threshold.value} dB`;
+      els.minSilenceValue.textContent = `${els.minSilence.value} ms`;
+    }
+
+    async function handleIncomingFiles(fileList) {
+      const files = Array.from(fileList).filter(f => /audio\/(mpeg|wav|ogg)/.test(f.type) || /\.(mp3|wav|ogg)$/i.test(f.name));
+      for (const file of files) {
+        const id = crypto.randomUUID();
+        const arrayBuffer = await file.arrayBuffer();
+        const audioBuffer = await decodeAudio(arrayBuffer);
+        const ext = file.name.split('.').pop().toLowerCase();
+        const item = {
+          id,
+          name: file.name,
+          ext,
+          type: file.type || mimeFromExt(ext),
+          sourceBlob: file,
+          sourceBuffer: audioBuffer,
+          processedBuffer: null,
+          processedBlob: null,
+          silences: [],
+          progress: 0,
+          history: []
+        };
+        state.files.push(item);
+        await saveToDB({ id, name: file.name, type: item.type, blob: file });
+      }
+      if (!state.selectedId && state.files.length) state.selectedId = state.files[0].id;
+      renderFileList();
+      refreshSelectedView();
+    }
+
+    function renderFileList() {
+      els.fileList.innerHTML = '';
+      if (!state.files.length) {
+        els.fileList.innerHTML = '<p class="text-sm text-slate-400">No files loaded yet.</p>';
+        return;
+      }
+      state.files.forEach(file => {
+        const active = file.id === state.selectedId;
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = `w-full text-left p-3 rounded-lg border transition ${active ? 'border-cyan-400 bg-cyan-400/10' : 'border-slate-700 bg-slate-800/40 hover:bg-slate-800/70'}`;
+        row.innerHTML = `
+          <div class="flex items-center justify-between gap-2">
+            <div class="truncate">
+              <div class="font-medium truncate">${file.name}</div>
+              <div class="text-xs text-slate-300">${file.sourceBuffer.numberOfChannels} ch • ${formatTime(file.sourceBuffer.duration)}</div>
+            </div>
+            <div class="text-xs ${file.processedBuffer ? 'text-emerald-300' : 'text-slate-400'}">${file.processedBuffer ? 'Processed' : 'Original'}</div>
+          </div>
+          <div class="mt-2 h-1.5 bg-slate-700 rounded overflow-hidden"><div class="h-full bg-cyan-400" style="width:${file.progress || 0}%"></div></div>
+        `;
+        row.addEventListener('click', () => {
+          state.selectedId = file.id;
+          renderFileList();
+          refreshSelectedView();
+        });
+        els.fileList.appendChild(row);
+      });
+    }
+
+    function getSelected() {
+      return state.files.find(f => f.id === state.selectedId) || null;
+    }
+
+    async function refreshSelectedView() {
+      const file = getSelected();
+      if (!file) return;
+
+      els.originalAudio.src = URL.createObjectURL(file.sourceBlob);
+      els.originalDuration.textContent = formatTime(file.sourceBuffer.duration);
+
+      const processedBlob = file.processedBlob || await audioBufferToWavBlob(file.sourceBuffer);
+      els.processedAudio.src = URL.createObjectURL(processedBlob);
+      els.processedDuration.textContent = formatTime((file.processedBuffer || file.sourceBuffer).duration);
+
+      drawWaves(file, processedBlob);
+      drawSilenceRegions(file.silences, file.sourceBuffer.duration);
+    }
+
+    function drawWaves(file, processedBlob) {
+      if (state.waves.original) state.waves.original.destroy();
+      if (state.waves.processed) state.waves.processed.destroy();
+      state.waves.original = WaveSurfer.create({
+        container: els.waveOriginal,
+        waveColor: '#22d3ee',
+        progressColor: '#0891b2',
+        height: 112,
+        normalize: true,
+        barWidth: 2,
+        cursorWidth: 1
+      });
+      state.waves.processed = WaveSurfer.create({
+        container: els.waveProcessed,
+        waveColor: '#34d399',
+        progressColor: '#059669',
+        height: 112,
+        normalize: true,
+        barWidth: 2,
+        cursorWidth: 1
+      });
+      state.waves.original.loadBlob(file.sourceBlob);
+      state.waves.processed.loadBlob(processedBlob);
+    }
+
+    function drawSilenceRegions(regions, totalDuration) {
+      els.silenceOverlay.innerHTML = '';
+      regions.forEach(region => {
+        const leftPct = (region.start / totalDuration) * 100;
+        const widthPct = ((region.end - region.start) / totalDuration) * 100;
+        const el = document.createElement('div');
+        el.className = 'wave-silence';
+        el.style.left = `${leftPct}%`;
+        el.style.width = `${widthPct}%`;
+        els.silenceOverlay.appendChild(el);
+      });
+    }
+
+    async function processSelected() {
+      const file = getSelected();
+      if (!file) return;
+      await processFile(file);
+      renderFileList();
+      refreshSelectedView();
+    }
+
+    async function processAll() {
+      for (const file of state.files) {
+        await processFile(file);
+      }
+      renderFileList();
+      refreshSelectedView();
+    }
+
+    async function processFile(file) {
+      const threshold = Number(els.threshold.value);
+      const minSilenceMs = Number(els.minSilence.value);
+      const normalize = els.normalize.checked;
+
+      file.history.push({
+        processedBuffer: file.processedBuffer,
+        processedBlob: file.processedBlob,
+        silences: structuredClone(file.silences)
+      });
+
+      file.progress = 8;
+      renderFileList();
+      const baseBuffer = file.processedBuffer || file.sourceBuffer;
+      const { outputBuffer, silences } = removeSilenceFromBuffer(baseBuffer, threshold, minSilenceMs, normalize, p => {
+        file.progress = Math.max(file.progress, p);
+        renderFileList();
+      });
+
+      file.processedBuffer = outputBuffer;
+      file.silences = silences;
+      file.processedBlob = await exportBufferByType(outputBuffer, file.ext, file.type);
+      file.progress = 100;
+    }
+
+    function undoSelected() {
+      const file = getSelected();
+      if (!file || !file.history.length) return;
+      const prev = file.history.pop();
+      file.processedBuffer = prev.processedBuffer;
+      file.processedBlob = prev.processedBlob;
+      file.silences = prev.silences || [];
+      file.progress = file.processedBuffer ? 100 : 0;
+      renderFileList();
+      refreshSelectedView();
+    }
+
+    async function exportSelected() {
+      const file = getSelected();
+      if (!file) return;
+      const buffer = file.processedBuffer || file.sourceBuffer;
+      const blob = await exportBufferByType(buffer, file.ext, file.type);
+      saveAs(blob, makeExportName(file.name));
+    }
+
+    function removeSilenceFromBuffer(buffer, thresholdDb, minSilenceMs, normalize, progressCb) {
+      const sampleRate = buffer.sampleRate;
+      const channels = buffer.numberOfChannels;
+      const frameSize = 1024;
+      const minSilentFrames = Math.max(1, Math.ceil((minSilenceMs / 1000) * sampleRate / frameSize));
+      const thresholdAmp = Math.pow(10, thresholdDb / 20);
+      const frameCount = Math.ceil(buffer.length / frameSize);
+      const frameSilent = new Array(frameCount).fill(false);
+
+      for (let f = 0; f < frameCount; f++) {
+        const start = f * frameSize;
+        const end = Math.min(start + frameSize, buffer.length);
+        let sumSq = 0;
+        let count = 0;
+        for (let c = 0; c < channels; c++) {
+          const data = buffer.getChannelData(c);
+          for (let i = start; i < end; i++) {
+            const v = data[i];
+            sumSq += v * v;
+            count++;
+          }
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, count));
+        frameSilent[f] = rms < thresholdAmp;
+        if (f % 25 === 0) progressCb(Math.min(60, Math.round((f / frameCount) * 60)));
+      }
+
+      const silenceRanges = [];
+      let runStart = -1;
+      for (let i = 0; i < frameCount; i++) {
+        if (frameSilent[i] && runStart === -1) runStart = i;
+        if ((!frameSilent[i] || i === frameCount - 1) && runStart !== -1) {
+          const runEnd = frameSilent[i] && i === frameCount - 1 ? i + 1 : i;
+          if (runEnd - runStart >= minSilentFrames) {
+            const startSample = runStart * frameSize;
+            const endSample = Math.min(runEnd * frameSize, buffer.length);
+            silenceRanges.push({
+              startSample,
+              endSample,
+              start: startSample / sampleRate,
+              end: endSample / sampleRate
+            });
+          }
+          runStart = -1;
+        }
+      }
+
+      const keepSegments = [];
+      let cursor = 0;
+      silenceRanges.forEach(s => {
+        if (s.startSample > cursor) keepSegments.push({ start: cursor, end: s.startSample });
+        cursor = s.endSample;
+      });
+      if (cursor < buffer.length) keepSegments.push({ start: cursor, end: buffer.length });
+      if (!keepSegments.length) keepSegments.push({ start: 0, end: buffer.length });
+
+      const newLength = keepSegments.reduce((acc, seg) => acc + (seg.end - seg.start), 0);
+      const out = audioCtx.createBuffer(channels, newLength, sampleRate);
+      for (let c = 0; c < channels; c++) {
+        const source = buffer.getChannelData(c);
+        const target = out.getChannelData(c);
+        let write = 0;
+        keepSegments.forEach(seg => {
+          target.set(source.subarray(seg.start, seg.end), write);
+          write += seg.end - seg.start;
+        });
+      }
+      progressCb(85);
+
+      if (normalize) {
+        let peak = 0;
+        for (let c = 0; c < channels; c++) {
+          const data = out.getChannelData(c);
+          for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
+        }
+        if (peak > 0) {
+          const gain = 0.98 / peak;
+          for (let c = 0; c < channels; c++) {
+            const data = out.getChannelData(c);
+            for (let i = 0; i < data.length; i++) data[i] *= gain;
+          }
+        }
+      }
+      progressCb(95);
+      return { outputBuffer: out, silences: silenceRanges };
+    }
+
+    async function exportBufferByType(buffer, ext, mimeType) {
+      if (ext === 'wav') return audioBufferToWavBlob(buffer);
+      if (ext === 'mp3') return audioBufferToMp3Blob(buffer);
+      if (ext === 'ogg') return audioBufferToOggBlob(buffer);
+      return new Blob([await (await audioBufferToWavBlob(buffer)).arrayBuffer()], { type: mimeType || 'audio/wav' });
+    }
+
+    async function audioBufferToWavBlob(buffer) {
+      const wav = encodeWav(buffer);
+      return new Blob([wav], { type: 'audio/wav' });
+    }
+
+    async function audioBufferToMp3Blob(buffer) {
+      const channels = buffer.numberOfChannels;
+      const sampleRate = buffer.sampleRate;
+      const kbps = 128;
+      const encoder = new lamejs.Mp3Encoder(channels, sampleRate, kbps);
+      const block = 1152;
+      const mp3Data = [];
+      const left = floatTo16BitPCM(buffer.getChannelData(0));
+      const right = channels > 1 ? floatTo16BitPCM(buffer.getChannelData(1)) : null;
+      for (let i = 0; i < left.length; i += block) {
+        const leftChunk = left.subarray(i, i + block);
+        const mp3buf = channels > 1
+          ? encoder.encodeBuffer(leftChunk, right.subarray(i, i + block))
+          : encoder.encodeBuffer(leftChunk);
+        if (mp3buf.length > 0) mp3Data.push(new Int8Array(mp3buf));
+      }
+      const end = encoder.flush();
+      if (end.length > 0) mp3Data.push(new Int8Array(end));
+      return new Blob(mp3Data, { type: 'audio/mpeg' });
+    }
+
+    async function audioBufferToOggBlob(buffer) {
+      const wavBlob = await audioBufferToWavBlob(buffer);
+      const tempUrl = URL.createObjectURL(wavBlob);
+      const audio = new Audio(tempUrl);
+      const streamDest = audioCtx.createMediaStreamDestination();
+      const source = audioCtx.createMediaElementSource(audio);
+      source.connect(streamDest);
+      source.connect(audioCtx.destination);
+
+      const chunks = [];
+      const recorder = new MediaRecorder(streamDest.stream, { mimeType: 'audio/ogg;codecs=opus' });
+      recorder.ondataavailable = e => chunks.push(e.data);
+      const done = new Promise(resolve => recorder.onstop = () => resolve());
+      recorder.start();
+      await audio.play();
+      await new Promise(resolve => audio.onended = resolve);
+      recorder.stop();
+      await done;
+      source.disconnect();
+      URL.revokeObjectURL(tempUrl);
+      return new Blob(chunks, { type: 'audio/ogg' });
+    }
+
+    function encodeWav(buffer) {
+      const channels = buffer.numberOfChannels;
+      const sampleRate = buffer.sampleRate;
+      const length = buffer.length * channels * 2;
+      const out = new ArrayBuffer(44 + length);
+      const view = new DataView(out);
+      writeString(view, 0, 'RIFF');
+      view.setUint32(4, 36 + length, true);
+      writeString(view, 8, 'WAVE');
+      writeString(view, 12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, channels, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * channels * 2, true);
+      view.setUint16(32, channels * 2, true);
+      view.setUint16(34, 16, true);
+      writeString(view, 36, 'data');
+      view.setUint32(40, length, true);
+
+      const channelData = [];
+      for (let c = 0; c < channels; c++) channelData.push(buffer.getChannelData(c));
+      let offset = 44;
+      for (let i = 0; i < buffer.length; i++) {
+        for (let c = 0; c < channels; c++) {
+          const s = Math.max(-1, Math.min(1, channelData[c][i]));
+          view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+          offset += 2;
+        }
+      }
+      return out;
+    }
+
+    function writeString(view, offset, str) {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    }
+
+    function floatTo16BitPCM(floatData) {
+      const out = new Int16Array(floatData.length);
+      for (let i = 0; i < floatData.length; i++) {
+        const s = Math.max(-1, Math.min(1, floatData[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return out;
+    }
+
+    async function decodeAudio(arrayBuffer) {
+      return await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+    }
+
+    function formatTime(seconds) {
+      if (!Number.isFinite(seconds)) return '-';
+      const m = Math.floor(seconds / 60);
+      const s = (seconds % 60).toFixed(2).padStart(5, '0');
+      return `${m}:${s}`;
+    }
+
+    function makeExportName(name) {
+      const dot = name.lastIndexOf('.');
+      const base = dot > -1 ? name.slice(0, dot) : name;
+      const ext = dot > -1 ? name.slice(dot + 1) : 'wav';
+      return `${base}-cleaned.${ext}`;
+    }
+
+    function mimeFromExt(ext) {
+      if (ext === 'mp3') return 'audio/mpeg';
+      if (ext === 'ogg') return 'audio/ogg';
+      return 'audio/wav';
+    }
+
+    function togglePlayPause() {
+      const target = document.activeElement === els.originalAudio ? els.originalAudio : els.processedAudio;
+      if (target.paused) target.play();
+      else target.pause();
+    }
+
+    async function initDB() {
+      state.db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open('audio-silence-remover-db', 1);
+        req.onerror = () => reject(req.error);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', { keyPath: 'id' });
+        };
+        req.onsuccess = () => resolve(req.result);
+      });
+    }
+
+    async function saveToDB(record) {
+      await new Promise((resolve, reject) => {
+        const tx = state.db.transaction('files', 'readwrite');
+        tx.objectStore('files').put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async function loadStoredFiles() {
+      const records = await new Promise((resolve, reject) => {
+        const tx = state.db.transaction('files', 'readonly');
+        const req = tx.objectStore('files').getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+
+      for (const record of records) {
+        try {
+          const arrayBuffer = await record.blob.arrayBuffer();
+          const sourceBuffer = await decodeAudio(arrayBuffer);
+          const ext = record.name.split('.').pop().toLowerCase();
+          state.files.push({
+            id: record.id,
+            name: record.name,
+            ext,
+            type: record.type,
+            sourceBlob: record.blob,
+            sourceBuffer,
+            processedBuffer: null,
+            processedBlob: null,
+            silences: [],
+            progress: 0,
+            history: []
+          });
+        } catch (err) {
+          console.error('Failed to restore file from IndexedDB', err);
+        }
+      }
+      if (state.files.length) state.selectedId = state.files[0].id;
+    }
+  </script>
+</body>
+</html>
